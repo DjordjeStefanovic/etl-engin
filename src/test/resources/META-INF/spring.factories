@@ -1,0 +1,3 @@
+org.springframework.test.context.ContextCustomizerFactory = \
+    com.djordjes.scaffold.config.SqlTestContainersSpringContextCustomizerFactory,com.djordjes.scaffold.config.\
+    RedisTestContainersSpringContextCustomizerFactory
