@@ -254,6 +254,255 @@ docker compose -f src/main/docker/app.yml up -d
 
 For more information refer to [Using Docker and Docker-Compose][], this page also contains information on the Docker Compose sub-generator (`jhipster docker-compose`), which is able to generate Docker configurations for one or several JHipster applications.
 
+## AWS Deployment
+
+### Prerequisites
+
+Before deploying to AWS, ensure you have:
+
+1. **AWS CLI** configured with appropriate credentials (`aws configure`)
+2. **Terraform** (>= 1.6) and **Terragrunt** (>= 0.54) installed
+3. An **existing VPC** with public and private subnets
+4. An **EC2 key pair** for SSH access
+5. A **PostgreSQL RDS instance** (or plan to create one)
+6. An **S3 bucket** for storing application JARs and Terraform state
+
+### Infrastructure Setup
+
+The infrastructure is defined using Terraform modules and managed with Terragrunt. Configuration files are in `terraform/` and `terragrunt/` directories.
+
+#### 1. Configure Environment Variables
+
+Update `terragrunt/prod/env.hcl` with your AWS infrastructure details:
+
+```hcl
+vpc_id             = "vpc-xxxxxxxxxxxxx"
+private_subnet_ids = ["subnet-xxxxxxxxxxxxx", "subnet-yyyyyyyyyyyyy"]
+public_subnet_ids  = ["subnet-zzzzzzzzzzzzz", "subnet-aaaaaaaaaaaaaa"]
+ami_id             = "ami-xxxxxxxxxxxxx"  # Amazon Linux 2023 with Java
+key_name           = "etl-en-gin-prod"
+alarm_email        = "your-email@example.com"
+```
+
+#### 2. Create Required AWS Resources
+
+First, create the S3 bucket and DynamoDB table for Terraform state:
+
+```bash
+# Create S3 bucket for Terraform state
+aws s3 mb s3://etl-en-gin-terraform-state-$(aws sts get-caller-identity --query Account --output text)
+
+# Enable versioning
+aws s3api put-bucket-versioning \
+  --bucket etl-en-gin-terraform-state-$(aws sts get-caller-identity --query Account --output text) \
+  --versioning-configuration Status=Enabled
+
+# Create DynamoDB table for state locking
+aws dynamodb create-table \
+  --table-name etl-en-gin-terraform-locks \
+  --attribute-definitions AttributeName=LockID,AttributeType=S \
+  --key-schema AttributeName=LockID,KeyType=HASH \
+  --billing-mode PAY_PER_REQUEST
+```
+
+#### 3. Deploy Infrastructure
+
+Deploy all components (Redis, EC2/ASG, Monitoring):
+
+```bash
+cd terragrunt/prod
+
+# Initialize and preview changes
+terragrunt run-all init
+terragrunt run-all plan
+
+# Deploy everything
+export DB_ENDPOINT="your-rds-endpoint:5432"
+export DB_USERNAME="etlengin"
+export DB_PASSWORD="your-secure-password"
+export JWT_SECRET="your-base64-encoded-jwt-secret"
+
+terragrunt run-all apply
+```
+
+Or deploy individual components:
+
+```bash
+# Deploy Redis first
+cd terragrunt/prod/redis
+terragrunt apply
+
+# Deploy EC2/ASG (depends on Redis)
+cd ../ec2
+terragrunt apply
+
+# Deploy monitoring
+cd ../monitoring
+terragrunt apply
+```
+
+#### 4. Note the Outputs
+
+After deployment, note important outputs:
+
+```bash
+cd terragrunt/prod/ec2
+terragrunt output
+```
+
+You'll see:
+
+- **ALB DNS name** - Your application URL
+- **ASG name** - For deployments
+- **Security group IDs** - For troubleshooting
+
+### Application Deployment
+
+#### Option 1: Automated Deployment Script
+
+Use the provided deployment script:
+
+```bash
+# Create S3 bucket for application JARs
+aws s3 mb s3://etl-en-gin-deployments
+
+# Run deployment
+export AWS_REGION="us-east-1"
+export ENVIRONMENT="prod"
+bash scripts/deploy-aws.sh
+```
+
+The script will:
+
+1. Build the production JAR
+2. Upload to S3
+3. Deploy to all EC2 instances via AWS Systems Manager
+4. Verify health checks
+
+#### Option 2: Manual Deployment
+
+```bash
+# Build production JAR
+./mvnw -Pprod clean verify
+
+# Upload to S3
+aws s3 cp target/etl-en-gin-0.0.1-SNAPSHOT.jar \
+  s3://etl-en-gin-deployments/etl-en-gin/prod/etl-en-gin.jar
+
+# SSH to an instance and download
+ssh -i ~/.ssh/etl-en-gin-prod.pem ec2-user@<instance-ip>
+aws s3 cp s3://etl-en-gin-deployments/etl-en-gin/prod/etl-en-gin.jar /opt/etl-en-gin/
+sudo systemctl restart etl-en-gin
+```
+
+### Environment Configuration
+
+The application uses environment variables in production:
+
+- **SPRING_DATASOURCE_URL** - PostgreSQL connection string
+- **SPRING_DATASOURCE_USERNAME** - Database username
+- **SPRING_DATASOURCE_PASSWORD** - Database password
+- **REDIS_SERVER** - Redis connection string (format: `redis://hostname:port`)
+- **JWT_SECRET** - Base64-encoded JWT secret
+- **SERVER_PORT** - Application port (default: 8077)
+
+These are configured in the EC2 user data script (`terraform/modules/ec2/user_data.sh`).
+
+### Monitoring and Alarms
+
+CloudWatch alarms are configured for:
+
+- **CPU Utilization** (threshold: 80%)
+- **Memory Usage** (threshold: 85%)
+- **Disk Usage** (threshold: 90%)
+- **5XX Error Rate** (threshold: 10 errors/minute)
+- **Response Time** (threshold: 2 seconds)
+- **Unhealthy Hosts**
+
+View metrics in the CloudWatch Dashboard: `etl-en-gin-prod`
+
+Alarms send notifications to the email configured in `env.hcl`.
+
+### Accessing the Application
+
+```bash
+# Get ALB DNS name
+ALB_DNS=$(aws elbv2 describe-load-balancers \
+  --names "etl-en-gin-prod-alb" \
+  --query "LoadBalancers[0].DNSName" \
+  --output text)
+
+echo "Application URL: http://${ALB_DNS}"
+
+# Check health
+curl http://${ALB_DNS}/management/health
+```
+
+### Scaling
+
+Auto Scaling is configured with:
+
+- **Min instances**: 2
+- **Max instances**: 4
+- **Scaling triggers**: CPU > 70% or Request Count > 1000/target
+
+To manually adjust:
+
+```bash
+aws autoscaling set-desired-capacity \
+  --auto-scaling-group-name etl-en-gin-prod-asg \
+  --desired-capacity 3
+```
+
+### Logs
+
+Application logs are sent to CloudWatch Logs:
+
+```bash
+# View application logs
+aws logs tail /aws/ec2/etl-en-gin/prod/application --follow
+
+# View error logs
+aws logs tail /aws/ec2/etl-en-gin/prod/error --follow
+```
+
+### Troubleshooting
+
+**Application won't start:**
+
+```bash
+# SSH to instance
+ssh -i ~/.ssh/etl-en-gin-prod.pem ec2-user@<instance-ip>
+
+# Check service status
+sudo systemctl status etl-en-gin
+
+# View logs
+sudo journalctl -u etl-en-gin -f
+```
+
+**Health check failing:**
+
+- Verify security groups allow traffic from ALB
+- Check database connectivity
+- Verify Redis endpoint is accessible
+- Review CloudWatch logs
+
+**Update Infrastructure:**
+
+```bash
+cd terragrunt/prod
+terragrunt run-all plan
+terragrunt run-all apply
+```
+
+**Destroy Infrastructure:**
+
+```bash
+cd terragrunt/prod
+terragrunt run-all destroy
+```
+
 ## Continuous Integration (optional)
 
 To configure CI for your project, run the ci-cd sub-generator (`jhipster ci-cd`), this will let you generate configuration files for a number of Continuous Integration systems. Consult the [Setting up Continuous Integration][] page for more information.
